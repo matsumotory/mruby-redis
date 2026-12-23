@@ -1567,3 +1567,52 @@ assert("Redis.connect_set_udptr with a connection that is never taken") do
   Redis.connect_set_udptr HOST, PORT
   assert_true HostUserData.null?
 end
+
+# Each value that is not a String where a command needs one. A script can have
+# them from a header that a request does not have or has twice, or from JSON.
+NOT_STRINGS = [nil, true, 1, 12345, 1.5, :set, :a_longer_symbol, [], ["a"], ["a", "b", "c", "d"], {"a" => "b"}]
+
+assert("Redis#sadd, Redis#srem with values that are not Strings") do
+  r = Redis.new HOST, PORT
+  r.del "set"
+
+  NOT_STRINGS.each do |value|
+    assert_raise(TypeError) {r.sadd value, "a"}
+    assert_raise(TypeError) {r.sadd "set", value}
+    assert_raise(TypeError) {r.sadd "set", "a", value}
+    assert_raise(TypeError) {r.srem value, "a"}
+    assert_raise(TypeError) {r.srem "set", value}
+    assert_raise(TypeError) {r.srem "set", "a", value}
+  end
+  assert_raise(ArgumentError) {r.sadd "set"}
+  assert_raise(ArgumentError) {r.srem "set"}
+
+  # no command was sent for them
+  assert_equal 0, r.scard("set")
+  assert_equal 1, r.sadd("set", "a")
+  assert_equal ["a"], r.smembers("set")
+  r.del "set"
+  r.close
+end
+
+assert("Redis#pfadd, Redis#pfcount, Redis#pfmerge, Redis#watch with a key that is not a String") do
+  r = Redis.new HOST, PORT
+  r.del "foos"
+
+  NOT_STRINGS.each do |key|
+    assert_raise(TypeError) {r.pfadd key, "a"}
+    assert_raise(TypeError) {r.pfcount key}
+    assert_raise(TypeError) {r.pfcount key, "foos"}
+    assert_raise(TypeError) {r.pfmerge key, "foos"}
+    assert_raise(TypeError) {r.pfmerge "foos", key}
+    assert_raise(TypeError) {r.watch key}
+    assert_raise(TypeError) {r.watch key, "foos"}
+  end
+
+  assert_equal 0, r.pfcount("foos")
+  assert_equal 1, r.pfadd("foos", "a")
+  assert_equal "OK", r.watch("foos")
+  r.unwatch
+  r.del "foos"
+  r.close
+end
