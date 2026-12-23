@@ -1539,6 +1539,33 @@ assert("Redis.new with one argument") do
   r.close
 end
 
+# A host from ENV or from a header of a request can be nil.
+assert("Redis.new and Redis.connect_set_udptr with a host or a port of another class") do
+  HostUserData.clear
+  Redis.connect_set_udptr HOST, PORT
+  r = Redis.new HOST, PORT
+
+  [nil, true, false, 12, 1.5, :localhost, [HOST], {HOST => PORT}].each do |host|
+    assert_raise(TypeError) {Redis.new host, PORT}
+    assert_raise(TypeError) {Redis.new host, PORT, 1}
+    assert_raise(TypeError) {Redis.connect_set_udptr host, PORT}
+    assert_raise(TypeError) {Redis.connect_set_raw host, PORT, 1}
+    assert_raise(TypeError) {r.__send__(:initialize, host, PORT)}
+  end
+  [nil, true, PORT.to_s, :port, [PORT]].each do |port|
+    assert_raise(TypeError) {Redis.new HOST, port}
+    assert_raise(TypeError) {Redis.connect_set_udptr HOST, port, 1}
+  end
+
+  # the connections made before are as they were
+  assert_equal "PONG", r.ping
+  r.close
+  r = Redis.new
+  assert_equal PORT, r.port
+  assert_equal "PONG", r.ping
+  r.close
+end
+
 assert("Redis.connect_set_udptr replaces a connection that no Redis.new has taken") do
   HostUserData.clear
   Redis.connect_set_udptr HOST, PORT
