@@ -1616,3 +1616,66 @@ assert("Redis#pfadd, Redis#pfcount, Redis#pfmerge, Redis#watch with a key that i
   r.del "foos"
   r.close
 end
+
+assert("Values that are not Strings reach the server as their to_s") do
+  r = Redis.new HOST, PORT
+  r.flushall
+  now = 1700000001
+
+  # each conversion makes a String that only the command refers to
+  5.times do
+    r.hmset "hash", "count", 1000001, "ts", now, :a_long_field_name, 1234567.5, 42, nil
+    assert_equal({"count" => "1000001", "ts" => "1700000001", "a_long_field_name" => "1234567.5", "42" => ""},
+                 r.hgetall("hash"))
+    r.del "hash"
+
+    r.mset "one", 1000001, 2000002, now, :three, 3000003
+    assert_equal ["1000001", "1700000001", "3000003"], r.mget("one", 2000002, :three)
+    assert_equal ["1000001", "1700000001", "3000003"], r.mget("one", "2000002", "three")
+  end
+
+  r.hmset "hash", 1000001, "a", 1000002, "b", 1000003, "c"
+  assert_equal ["a", "b", "c"], r.hmget("hash", 1000001, 1000002, 1000003)
+
+  assert_equal 1, r.pfadd("log", 1000001, 1000002, 1000003)
+  assert_equal 0, r.pfadd("log", "1000001", "1000002", "1000003")
+  assert_equal 1, r.pfadd("4000004", "a")
+  assert_equal 1, r.pfadd("5000005", "b")
+  assert_equal 5, r.pfcount("log", 4000004, 5000005)
+  r.pfmerge "all", "log", 4000004, 5000005
+  assert_equal 5, r.pfcount("all")
+
+  other = Redis.new HOST, PORT
+  r.watch "hash", 6000006, 7000007
+  other.set "6000006", "changed"
+  r.multi
+  r.set "result", "stored"
+  assert_nil r.exec
+  other.close
+
+  r.flushall
+  r.close
+end
+
+assert("Redis#set with EX or PX as a String") do
+  r = Redis.new HOST, PORT
+  5.times do
+    assert_equal "OK", r.set("hoge", "fuga", {"EX" => 1000.to_s, "NX" => false})
+    assert_true r.ttl("hoge") > 900
+    assert_equal "OK", r.set("hoge", "fuga", {"PX" => 1000000.to_s, "XX" => true})
+    assert_true r.ttl("hoge") > 900
+  end
+  r.del "hoge"
+  r.close
+end
+
+assert("Redis#queue with Symbols as values") do
+  r = Redis.new HOST, PORT
+  r.queue(:echo, :abc)
+  r.queue(:type, :xyz)
+  r.queue(:set, :key, :value)
+  r.queue(:get, :key)
+  r.queue(:del, :key)
+  assert_equal ["abc", :none, :OK, "value", 1], r.bulk_reply
+  r.close
+end
