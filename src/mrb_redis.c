@@ -944,9 +944,9 @@ static mrb_value mrb_redis_mget(mrb_state *mrb, mrb_value self)
       }
     }
   } else {
-    char const *msg = rr->str;
+    mrb_value msg = mrb_str_new_cstr(mrb, rr->str);
     freeReplyObject(rr);
-    mrb_raise(mrb, E_ARGUMENT_ERROR, msg);
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "%S", msg);
   }
 
   freeReplyObject(rr);
