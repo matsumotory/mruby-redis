@@ -1690,3 +1690,79 @@ assert("The message of an error reply of Redis#mget, #hmget, #mset and #hmset") 
   assert_equal message, assert_raise(ArgumentError) {r.hmset "foo", "bar", "baz"}.message
   r.close
 end
+
+# An Array of mruby holds up to 131072 values (MRB_ARY_LENGTH_MAX), and a
+# String up to 1 MB or more (MRB_STR_LENGTH_MAX), if the build has a limit.
+# The sanitizer job of the CI reports a reply that is not freed.
+assert("A reply that raises while the gem converts it") do
+  r = Redis.new HOST, PORT
+  r.flushall
+
+  # an error in the array of a reply
+  3.times do
+    r.multi
+    r.set "hoge", "fuga"
+    r.incr "hoge"
+    r.set "hoge", "piyo"
+    assert_raise(Redis::ReplyError) {r.exec}
+    assert_equal "piyo", r.get("hoge")
+  end
+
+  # an array of more values than an Array holds
+  132.times {|i| r.sadd "set", *(0...1000).map {|j| (i * 1000 + j).to_s}}
+  assert_equal 132000, r.scard("set")
+  3.times do
+    assert_raise(ArgumentError) {r.smembers "set"}
+    assert_equal "PONG", r.ping
+  end
+
+  # a value of more bytes than a String holds
+  r.queue(:setrange, "big", 20 * 1024 * 1024, "a")
+  r.reply
+  3.times do
+    begin
+      r.get "big"
+    rescue ArgumentError
+    end
+    begin
+      r.mget "hoge", "big"
+    rescue ArgumentError
+    end
+    assert_equal "PONG", r.ping
+  end
+
+  r.flushall
+  r.close
+end
+
+assert("A reply of a type that the gem does not convert") do
+  r = Redis.new HOST, PORT
+  r.flushall
+  r.hset "hash", "one", "1"
+
+  # a server of version 6 or later replies with maps from here on
+  r.queue(:hello, "3")
+  reply = begin
+            r.reply
+          rescue Redis::ConnectionError => e
+            e
+          end
+  # an older server does not know the command
+  unless reply.is_a?(Redis::ReplyError)
+    assert_equal "unknown reply type", reply.message
+    3.times do
+      r.queue(:hgetall, "hash")
+      assert_raise(Redis::ConnectionError) {r.reply}
+      assert_raise(Redis::ConnectionError) {r.hgetall "hash"}
+    end
+    # the replies after it are still there
+    r.queue(:hgetall, "hash")
+    r.queue(:echo, "abc")
+    r.queue(:echo, "def")
+    assert_raise(Redis::ConnectionError) {r.bulk_reply}
+    assert_equal ["abc", "def"], r.bulk_reply
+    assert_equal "PONG", r.ping
+  end
+
+  r.close
+end
