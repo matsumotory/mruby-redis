@@ -1679,3 +1679,14 @@ assert("Redis#queue with Symbols as values") do
   assert_equal ["abc", :none, :OK, "value", 1], r.bulk_reply
   r.close
 end
+
+assert("The message of an error reply of Redis#mget, #hmget, #mset and #hmset") do
+  r = Redis.new HOST, SECURED_PORT
+  message = assert_raise(Redis::ReplyError) {r.get "foo"}.message
+
+  assert_equal message, assert_raise(ArgumentError) {r.mget "foo", "bar"}.message
+  assert_equal message, assert_raise(ArgumentError) {r.hmget "foo", "bar"}.message
+  assert_equal message, assert_raise(ArgumentError) {r.mset "foo", "bar"}.message
+  assert_equal message, assert_raise(ArgumentError) {r.hmset "foo", "bar", "baz"}.message
+  r.close
+end
