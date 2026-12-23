@@ -80,7 +80,11 @@ typedef struct ReplyHandlingRule {
     .status_to_symbol = FALSE, .integer_to_bool = FALSE, .emptyarray_to_nil = FALSE, .return_exception = FALSE,        \
   }
 
+typedef mrb_value (*mrb_redis_reply_converter)(redisReply *reply, mrb_state *mrb, const ReplyHandlingRule *rule);
+
 static inline mrb_value mrb_redis_get_reply(redisReply *reply, mrb_state *mrb, const ReplyHandlingRule *rule);
+static mrb_value mrb_redis_take_reply(mrb_state *mrb, redisReply *reply, mrb_redis_reply_converter convert,
+                                      const ReplyHandlingRule *rule);
 static inline int mrb_redis_create_command_noarg(mrb_state *mrb, const char *cmd, const char **argv, size_t *lens);
 static inline int mrb_redis_create_command_str(mrb_state *mrb, const char *cmd, const char **argv, size_t *lens);
 static inline int mrb_redis_create_command_int(mrb_state *mrb, const char *cmd, const char **argv, size_t *lens);
@@ -767,11 +771,37 @@ static mrb_value mrb_redis_hkeys(mrb_state *mrb, mrb_value self)
   return mrb_redis_execute_command(mrb, self, argc, argv, lens, &rule);
 }
 
+/* The reply of HMGET and MGET: an Array with nil for each value that the server does not have or that is empty */
+static mrb_value mrb_redis_get_values(redisReply *reply, mrb_state *mrb, const ReplyHandlingRule *rule)
+{
+  mrb_value array;
+  size_t i;
+  int ai;
+
+  if (reply->type != REDIS_REPLY_ARRAY) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "%S", mrb_str_new_cstr(mrb, reply->str));
+  }
+  if (reply->elements == 0) {
+    return mrb_nil_value();
+  }
+
+  array = mrb_ary_new(mrb);
+  ai = mrb_gc_arena_save(mrb);
+  for (i = 0; i < reply->elements; i++) {
+    if (reply->element[i]->len > 0) {
+      mrb_ary_push(mrb, array, mrb_str_new(mrb, reply->element[i]->str, reply->element[i]->len));
+    } else {
+      mrb_ary_push(mrb, array, mrb_nil_value());
+    }
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  return array;
+}
+
 static mrb_value mrb_redis_hmget(mrb_state *mrb, mrb_value self)
 {
-  mrb_value *mrb_argv, array;
+  mrb_value *mrb_argv;
   mrb_int argc = 0;
-  int i;
   const char **argv;
   size_t *argvlen;
   redisContext *rc;
@@ -788,32 +818,13 @@ static mrb_value mrb_redis_hmget(mrb_state *mrb, mrb_value self)
 
   mrb_redis_put_args(mrb, mrb_argv, argc - 1, argv + 1, argvlen + 1);
 
-  array = mrb_nil_value();
   rc = mrb_redis_get_context(mrb, self);
   rr = redisCommandArgv(rc, argc, argv, argvlen);
   if (rc->err) {
     mrb_redis_check_error(rc, mrb);
   }
-  if (rr->type == REDIS_REPLY_ARRAY) {
-    if (rr->elements > 0) {
-      array = mrb_ary_new(mrb);
 
-      for (i = 0; i < rr->elements; i++) {
-        if (rr->element[i]->len > 0) {
-          mrb_ary_push(mrb, array, mrb_str_new(mrb, rr->element[i]->str, rr->element[i]->len));
-        } else {
-          mrb_ary_push(mrb, array, mrb_nil_value());
-        }
-      }
-    }
-  } else {
-    mrb_value msg = mrb_str_new_cstr(mrb, rr->str);
-    freeReplyObject(rr);
-    mrb_raisef(mrb, E_ARGUMENT_ERROR, "%S", msg);
-  }
-
-  freeReplyObject(rr);
-  return array;
+  return mrb_redis_take_reply(mrb, rr, mrb_redis_get_values, NULL);
 }
 
 static mrb_value mrb_redis_hmset(mrb_state *mrb, mrb_value self)
@@ -906,9 +917,8 @@ static mrb_value mrb_redis_mset(mrb_state *mrb, mrb_value self)
 
 static mrb_value mrb_redis_mget(mrb_state *mrb, mrb_value self)
 {
-  mrb_value *mrb_argv, array;
+  mrb_value *mrb_argv;
   mrb_int argc = 0;
-  int i;
   const char **argv;
   size_t *argvlen;
   redisContext *rc;
@@ -925,32 +935,13 @@ static mrb_value mrb_redis_mget(mrb_state *mrb, mrb_value self)
 
   mrb_redis_put_args(mrb, mrb_argv, argc - 1, argv + 1, argvlen + 1);
 
-  array = mrb_nil_value();
   rc = mrb_redis_get_context(mrb, self);
   rr = redisCommandArgv(rc, argc, argv, argvlen);
   if (rc->err) {
     mrb_redis_check_error(rc, mrb);
   }
-  if (rr->type == REDIS_REPLY_ARRAY) {
-    if (rr->elements > 0) {
-      array = mrb_ary_new(mrb);
 
-      for (i = 0; i < rr->elements; i++) {
-        if (rr->element[i]->len > 0) {
-          mrb_ary_push(mrb, array, mrb_str_new(mrb, rr->element[i]->str, rr->element[i]->len));
-        } else {
-          mrb_ary_push(mrb, array, mrb_nil_value());
-        }
-      }
-    }
-  } else {
-    mrb_value msg = mrb_str_new_cstr(mrb, rr->str);
-    freeReplyObject(rr);
-    mrb_raisef(mrb, E_ARGUMENT_ERROR, "%S", msg);
-  }
-
-  freeReplyObject(rr);
-  return array;
+  return mrb_redis_take_reply(mrb, rr, mrb_redis_get_values, NULL);
 }
 
 
@@ -1115,6 +1106,7 @@ static mrb_value mrb_redis_close(mrb_state *mrb, mrb_value self)
 
 static inline mrb_value mrb_redis_get_ary_reply(redisReply *reply, mrb_state *mrb, const ReplyHandlingRule *rule);
 
+/* Does not free reply, which can be a part of another one: mrb_redis_take_reply frees the whole */
 static inline mrb_value mrb_redis_get_reply(redisReply *reply, mrb_state *mrb, const ReplyHandlingRule *rule)
 {
   switch (reply->type) {
@@ -1149,12 +1141,10 @@ static inline mrb_value mrb_redis_get_reply(redisReply *reply, mrb_state *mrb, c
     if (rule->return_exception) {
       return exc;
     } else {
-      freeReplyObject(reply);
       mrb_exc_raise(mrb, exc);
     }
   } break;
   default:
-    freeReplyObject(reply);
     mrb_raise(mrb, E_REDIS_ERROR, "unknown reply type");
   }
 }
@@ -1173,6 +1163,32 @@ static inline mrb_value mrb_redis_get_ary_reply(redisReply *reply, mrb_state *mr
     mrb_gc_arena_restore(mrb, ai);
   }
   return ary;
+}
+
+/* Converts reply with convert, and frees it, also when the conversion raises */
+static mrb_value mrb_redis_take_reply(mrb_state *mrb, redisReply *reply, mrb_redis_reply_converter convert,
+                                      const ReplyHandlingRule *rule)
+{
+  struct mrb_jmpbuf *prev_jmp = mrb->jmp;
+  struct mrb_jmpbuf c_jmp;
+  mrb_value value = mrb_nil_value();
+
+  MRB_TRY(&c_jmp)
+  {
+    mrb->jmp = &c_jmp;
+    value = convert(reply, mrb, rule);
+    mrb->jmp = prev_jmp;
+  }
+  MRB_CATCH(&c_jmp)
+  {
+    mrb->jmp = prev_jmp;
+    freeReplyObject(reply);
+    MRB_THROW(mrb->jmp);
+  }
+  MRB_END_EXC(&c_jmp);
+
+  freeReplyObject(reply);
+  return value;
 }
 
 static mrb_value mrb_redisAppendCommandArgv(mrb_state *mrb, mrb_value self)
@@ -1245,29 +1261,13 @@ static mrb_value mrb_redisGetReply(mrb_state *mrb, mrb_value self)
   errno = 0;
   rc = redisGetReply(context, (void **)&reply);
   if (rc == REDIS_OK && reply != NULL) {
-    struct mrb_jmpbuf *prev_jmp = mrb->jmp;
-    struct mrb_jmpbuf c_jmp;
-
-    MRB_TRY(&c_jmp)
-    {
-      mrb->jmp = &c_jmp;
-      reply_val = mrb_redis_get_reply(reply, mrb, &rule);
-      if (queue_counter > 1) {
-        mrb_iv_set(mrb, self, queue_counter_sym, mrb_fixnum_value(--queue_counter));
-      } else {
-        mrb_iv_remove(mrb, self, queue_counter_sym);
-      }
-      mrb->jmp = prev_jmp;
+    /* the reply is read, also when its conversion raises */
+    if (queue_counter > 1) {
+      mrb_iv_set(mrb, self, queue_counter_sym, mrb_fixnum_value(--queue_counter));
+    } else {
+      mrb_iv_remove(mrb, self, queue_counter_sym);
     }
-    MRB_CATCH(&c_jmp)
-    {
-      mrb->jmp = prev_jmp;
-      freeReplyObject(reply);
-      MRB_THROW(mrb->jmp);
-    }
-    MRB_END_EXC(&c_jmp);
-
-    freeReplyObject(reply);
+    reply_val = mrb_redis_take_reply(mrb, reply, mrb_redis_get_reply, &rule);
   } else {
     mrb_redis_check_error(context, mrb);
   }
@@ -1485,7 +1485,6 @@ static inline redisContext *mrb_redis_get_context(mrb_state *mrb, mrb_value self
 static inline mrb_value mrb_redis_execute_command(mrb_state *mrb, mrb_value self, int argc, const char **argv,
                                                   const size_t *lens, const ReplyHandlingRule *rule)
 {
-  mrb_value ret;
   redisReply *rr;
   redisContext *rc = mrb_redis_get_context(mrb, self);
 
@@ -1494,9 +1493,7 @@ static inline mrb_value mrb_redis_execute_command(mrb_state *mrb, mrb_value self
     mrb_redis_check_error(rc, mrb);
   }
 
-  ret = mrb_redis_get_reply(rr, mrb, rule);
-  freeReplyObject(rr);
-  return ret;
+  return mrb_redis_take_reply(mrb, rr, mrb_redis_get_reply, rule);
 }
 
 void mrb_mruby_redis_gem_init(mrb_state *mrb)
