@@ -192,18 +192,18 @@ static mrb_value mrb_redis_connect_set_raw(mrb_state *mrb, mrb_value self)
 {
   redisContext *rc;
   mrb_redis_kept_connection *kept;
-  mrb_value host, port;
-  mrb_int timeout = 1;
+  mrb_value host;
+  mrb_int port, timeout = 1;
   struct timeval timeout_struct = {timeout, 0};
 
-  if (mrb_get_args(mrb, "oo|i", &host, &port, &timeout) == 3) {
+  if (mrb_get_args(mrb, "Si|i", &host, &port, &timeout) == 3) {
     timeout_struct.tv_sec = timeout;
   }
 
   /* before the connection is made, so that no exception can leave it unowned */
   kept = mrb_redis_kept_connection_get(mrb, TRUE);
 
-  rc = redisConnectWithTimeout(mrb_str_to_cstr(mrb, host), mrb_fixnum(port), timeout_struct);
+  rc = redisConnectWithTimeout(mrb_str_to_cstr(mrb, host), (int)port, timeout_struct);
   if (rc == NULL || rc->err) {
     redisFree(rc);
     mrb_raise(mrb, E_REDIS_ERROR, "redis connection failed.");
@@ -222,14 +222,14 @@ static mrb_value mrb_redis_connect_set_raw(mrb_state *mrb, mrb_value self)
  */
 static mrb_value mrb_redis_connect(mrb_state *mrb, mrb_value self)
 {
-  mrb_value host, port;
-  mrb_int timeout = 1;
+  mrb_value host;
+  mrb_int port, timeout = 1;
   struct timeval timeout_struct = {timeout, 0};
   mrb_int argc;
   mrb_redis_kept_connection *kept = NULL;
   redisContext *rc;
 
-  argc = mrb_get_args(mrb, "|oo|i", &host, &port, &timeout);
+  argc = mrb_get_args(mrb, "|Sii", &host, &port, &timeout);
   if (argc == 1) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "wrong number of arguments (given 1, expected 0, 2 or 3)");
   }
@@ -255,7 +255,7 @@ static mrb_value mrb_redis_connect(mrb_state *mrb, mrb_value self)
     if (argc == 3) {
       timeout_struct.tv_sec = timeout;
     }
-    rc = redisConnectWithTimeout(mrb_str_to_cstr(mrb, host), mrb_fixnum(port), timeout_struct);
+    rc = redisConnectWithTimeout(mrb_str_to_cstr(mrb, host), (int)port, timeout_struct);
     if (rc == NULL || rc->err) {
       redisFree(rc);
       mrb_raise(mrb, E_REDIS_ERROR, "redis connection failed.");
