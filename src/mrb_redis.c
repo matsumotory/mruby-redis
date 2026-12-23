@@ -602,7 +602,7 @@ static mrb_value mrb_redis_sadd(mrb_state *mrb, mrb_value self)
   size_t argc;
   int i;
 
-  mrb_get_args(mrb, "o*", &key, &members, &members_len);
+  mrb_get_args(mrb, "S*", &key, &members, &members_len);
   if (members_len == 0) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "too few arguments");
   }
@@ -613,6 +613,7 @@ static mrb_value mrb_redis_sadd(mrb_state *mrb, mrb_value self)
 
   CREATE_REDIS_COMMAND_ARG1(argv, lens, "SADD", key);
   for (i = 0; i < members_len; i++) {
+    mrb_ensure_string_type(mrb, members[i]);
     argv[i + 2] = RSTRING_PTR(members[i]);
     lens[i + 2] = RSTRING_LEN(members[i]);
   }
@@ -629,7 +630,7 @@ static mrb_value mrb_redis_srem(mrb_state *mrb, mrb_value self)
   size_t *lens, argc;
   int i;
 
-  mrb_get_args(mrb, "o*", &key, &members, &members_len);
+  mrb_get_args(mrb, "S*", &key, &members, &members_len);
   if (members_len < 1) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "wrong number of arguments");
   }
@@ -640,6 +641,7 @@ static mrb_value mrb_redis_srem(mrb_state *mrb, mrb_value self)
 
   CREATE_REDIS_COMMAND_ARG1(argv, lens, "SREM", key);
   for (i = 0; i < members_len; i++) {
+    mrb_ensure_string_type(mrb, members[i]);
     argv[i + 2] = RSTRING_PTR(members[i]);
     lens[i + 2] = RSTRING_LEN(members[i]);
   }
@@ -1063,7 +1065,7 @@ static mrb_value mrb_redis_pfadd(mrb_state *mrb, mrb_value self)
   const char **argv;
   size_t *argvlen;
 
-  mrb_get_args(mrb, "o*", &key, &mrb_rest_argv, &rest_argc);
+  mrb_get_args(mrb, "S*", &key, &mrb_rest_argv, &rest_argc);
   argc = rest_argc + 2;
 
   argv = (const char **)alloca(argc * sizeof(char *));
@@ -1093,7 +1095,7 @@ static mrb_value mrb_redis_pfcount(mrb_state *mrb, mrb_value self)
   const char **argv;
   size_t *argvlen;
 
-  mrb_get_args(mrb, "o*", &key, &mrb_rest_argv, &rest_argc);
+  mrb_get_args(mrb, "S*", &key, &mrb_rest_argv, &rest_argc);
   argc = rest_argc + 2;
 
   argv = (const char **)alloca(argc * sizeof(char *));
@@ -1123,7 +1125,7 @@ static mrb_value mrb_redis_pfmerge(mrb_state *mrb, mrb_value self)
   const char **argv;
   size_t *argvlen;
 
-  mrb_get_args(mrb, "oo*", &dest_struct, &src_struct, &mrb_rest_argv, &rest_argc);
+  mrb_get_args(mrb, "SS*", &dest_struct, &src_struct, &mrb_rest_argv, &rest_argc);
   argc = rest_argc + 3;
 
   argv = (const char **)alloca(argc * sizeof(char *));
@@ -1381,7 +1383,7 @@ static mrb_value mrb_redis_watch(mrb_state *mrb, mrb_value self)
   const char **argv;
   size_t *argvlen;
 
-  mrb_get_args(mrb, "o*", &key, &mrb_rest_argv, &rest_argc);
+  mrb_get_args(mrb, "S*", &key, &mrb_rest_argv, &rest_argc);
   argc = rest_argc + 2;
 
   argv = (const char **)alloca(argc * sizeof(char *));
