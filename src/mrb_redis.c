@@ -342,6 +342,46 @@ static mrb_value mrb_redis_select(mrb_state *mrb, mrb_value self)
   return mrb_redis_execute_command(mrb, self, argc, argv, lens, &rule);
 }
 
+/* The options of Redis#set, which stay in the Hash of the script */
+typedef struct {
+  mrb_value ex, px;
+  mrb_bool nx, xx;
+  mrb_bool unknown;
+} mrb_redis_set_options;
+
+static int mrb_redis_set_option(mrb_state *mrb, mrb_value key, mrb_value val, void *data)
+{
+  mrb_redis_set_options *options = (mrb_redis_set_options *)data;
+
+  if (!mrb_string_p(key) || RSTRING_LEN(key) != 2) {
+    options->unknown = TRUE;
+  } else if (memcmp(RSTRING_PTR(key), "EX", 2) == 0) {
+    options->ex = val;
+  } else if (memcmp(RSTRING_PTR(key), "PX", 2) == 0) {
+    options->px = val;
+  } else if (memcmp(RSTRING_PTR(key), "NX", 2) == 0) {
+    options->nx = mrb_bool(val);
+  } else if (memcmp(RSTRING_PTR(key), "XX", 2) == 0) {
+    options->xx = mrb_bool(val);
+  } else {
+    options->unknown = TRUE;
+  }
+  return 0;
+}
+
+static void mrb_redis_set_unknown_option(mrb_state *mrb, mrb_value opt)
+{
+  static const char *const known[] = {"EX", "PX", "NX", "XX"};
+  size_t i;
+
+  opt = mrb_hash_dup(mrb, opt);
+  for (i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+    mrb_hash_delete_key(mrb, opt, mrb_str_new_cstr(mrb, known[i]));
+  }
+  mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown option(s) specified %S (note: only string can be key, not the symbol",
+             mrb_hash_keys(mrb, opt));
+}
+
 static mrb_value mrb_redis_set(mrb_state *mrb, mrb_value self)
 {
   mrb_value key, val, opt;
@@ -355,22 +395,18 @@ static mrb_value mrb_redis_set(mrb_state *mrb, mrb_value self)
 
   CREATE_REDIS_COMMAND_ARG2(argv, lens, "SET", key, val);
   if (b) {
+    mrb_redis_set_options options = {mrb_nil_value(), mrb_nil_value(), FALSE, FALSE, FALSE};
     mrb_value ex, px;
-    mrb_bool nx, xx;
 
-    /* the Hash no longer refers to a value that is deleted from it */
-    ex = mrb_hash_delete_key(mrb, opt, mrb_str_new_cstr(mrb, "EX"));
-    mrb_gc_protect(mrb, ex);
-    px = mrb_hash_delete_key(mrb, opt, mrb_str_new_cstr(mrb, "PX"));
-    mrb_gc_protect(mrb, px);
-    nx = mrb_bool(mrb_hash_delete_key(mrb, opt, mrb_str_new_cstr(mrb, "NX")));
-    xx = mrb_bool(mrb_hash_delete_key(mrb, opt, mrb_str_new_cstr(mrb, "XX")));
+    mrb_hash_foreach(mrb, mrb_hash_ptr(opt), mrb_redis_set_option, &options);
+    ex = options.ex;
+    px = options.px;
 
     if (!mrb_nil_p(ex) && !mrb_nil_p(px)) {
       mrb_raise(mrb, E_ARGUMENT_ERROR, "Only one of EX or PX can be set");
     }
 
-    if (nx && xx) {
+    if (options.nx && options.xx) {
       mrb_raise(mrb, E_ARGUMENT_ERROR, "Either NX or XX is true");
     }
 
@@ -404,21 +440,20 @@ static mrb_value mrb_redis_set(mrb_state *mrb, mrb_value self)
       c++;
     }
 
-    if (nx) {
+    if (options.nx) {
       argv[c] = "NX";
       lens[c] = strlen("NX");
       c++;
     }
 
-    if (xx) {
+    if (options.xx) {
       argv[c] = "XX";
       lens[c] = strlen("XX");
       c++;
     }
 
-    if (!mrb_hash_empty_p(mrb, opt)) {
-      mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown option(s) specified %S (note: only string can be key, not the symbol",
-                 mrb_hash_keys(mrb, opt));
+    if (options.unknown) {
+      mrb_redis_set_unknown_option(mrb, opt);
     }
   }
 
