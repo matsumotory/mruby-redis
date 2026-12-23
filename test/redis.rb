@@ -1696,6 +1696,40 @@ assert("Redis#set with EX or PX as a String") do
   r.close
 end
 
+assert("Redis#set leaves the Hash of options as it is") do
+  r = Redis.new HOST, PORT
+  r.flushall
+
+  opts = {"EX" => "1000", "NX" => true}
+  assert_equal "OK", r.set("first", "a", opts)
+  assert_equal "OK", r.set("second", "b", opts)
+  # each command has all the options
+  assert_true r.ttl("first") > 900
+  assert_true r.ttl("second") > 900
+  assert_nil r.set("second", "c", opts)
+  assert_equal "b", r.get("second")
+  assert_equal({"EX" => "1000", "NX" => true}, opts)
+
+  opts = {"PX" => 1000000, "XX" => true}.freeze
+  assert_equal "OK", r.set("second", "d", opts)
+  assert_nil r.set("third", "e", opts)
+  assert_true r.ttl("second") > 900
+  assert_equal({"PX" => 1000000, "XX" => true}, opts)
+
+  # the message of an option that is not known names that option only
+  opts = {"EX" => 10, "ex" => 10}
+  2.times do
+    message = assert_raise(ArgumentError) {r.set "hoge", "fuga", opts}.message
+    assert_equal 'unknown option(s) specified ["ex"]', message[0, 34]
+  end
+  assert_raise(ArgumentError) {r.set "hoge", "fuga", {"EX" => 10, "PX" => 10}}
+  assert_raise(ArgumentError) {r.set "hoge", "fuga", {"NX" => true, "XX" => true}}
+  assert_nil r.get("hoge")
+
+  r.flushall
+  r.close
+end
+
 assert("Redis#queue with Symbols as values") do
   r = Redis.new HOST, PORT
   r.queue(:echo, :abc)
