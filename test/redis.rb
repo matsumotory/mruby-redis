@@ -1539,6 +1539,33 @@ assert("Redis.new with one argument") do
   r.close
 end
 
+# A host from ENV or from a header of a request can be nil.
+assert("Redis.new and Redis.connect_set_udptr with a host or a port of another class") do
+  HostUserData.clear
+  Redis.connect_set_udptr HOST, PORT
+  r = Redis.new HOST, PORT
+
+  [nil, true, false, 12, 1.5, :localhost, [HOST], {HOST => PORT}].each do |host|
+    assert_raise(TypeError) {Redis.new host, PORT}
+    assert_raise(TypeError) {Redis.new host, PORT, 1}
+    assert_raise(TypeError) {Redis.connect_set_udptr host, PORT}
+    assert_raise(TypeError) {Redis.connect_set_raw host, PORT, 1}
+    assert_raise(TypeError) {r.__send__(:initialize, host, PORT)}
+  end
+  [nil, true, PORT.to_s, :port, [PORT]].each do |port|
+    assert_raise(TypeError) {Redis.new HOST, port}
+    assert_raise(TypeError) {Redis.connect_set_udptr HOST, port, 1}
+  end
+
+  # the connections made before are as they were
+  assert_equal "PONG", r.ping
+  r.close
+  r = Redis.new
+  assert_equal PORT, r.port
+  assert_equal "PONG", r.ping
+  r.close
+end
+
 assert("Redis.connect_set_udptr replaces a connection that no Redis.new has taken") do
   HostUserData.clear
   Redis.connect_set_udptr HOST, PORT
@@ -1566,4 +1593,237 @@ assert("Redis.connect_set_udptr with a connection that is never taken") do
   HostUserData.clear
   Redis.connect_set_udptr HOST, PORT
   assert_true HostUserData.null?
+end
+
+# Each value that is not a String where a command needs one. A script can have
+# them from a header that a request does not have or has twice, or from JSON.
+NOT_STRINGS = [nil, true, 1, 12345, 1.5, :set, :a_longer_symbol, [], ["a"], ["a", "b", "c", "d"], {"a" => "b"}]
+
+assert("Redis#sadd, Redis#srem with values that are not Strings") do
+  r = Redis.new HOST, PORT
+  r.del "set"
+
+  NOT_STRINGS.each do |value|
+    assert_raise(TypeError) {r.sadd value, "a"}
+    assert_raise(TypeError) {r.sadd "set", value}
+    assert_raise(TypeError) {r.sadd "set", "a", value}
+    assert_raise(TypeError) {r.srem value, "a"}
+    assert_raise(TypeError) {r.srem "set", value}
+    assert_raise(TypeError) {r.srem "set", "a", value}
+  end
+  assert_raise(ArgumentError) {r.sadd "set"}
+  assert_raise(ArgumentError) {r.srem "set"}
+
+  # no command was sent for them
+  assert_equal 0, r.scard("set")
+  assert_equal 1, r.sadd("set", "a")
+  assert_equal ["a"], r.smembers("set")
+  r.del "set"
+  r.close
+end
+
+assert("Redis#pfadd, Redis#pfcount, Redis#pfmerge, Redis#watch with a key that is not a String") do
+  r = Redis.new HOST, PORT
+  r.del "foos"
+
+  NOT_STRINGS.each do |key|
+    assert_raise(TypeError) {r.pfadd key, "a"}
+    assert_raise(TypeError) {r.pfcount key}
+    assert_raise(TypeError) {r.pfcount key, "foos"}
+    assert_raise(TypeError) {r.pfmerge key, "foos"}
+    assert_raise(TypeError) {r.pfmerge "foos", key}
+    assert_raise(TypeError) {r.watch key}
+    assert_raise(TypeError) {r.watch key, "foos"}
+  end
+
+  assert_equal 0, r.pfcount("foos")
+  assert_equal 1, r.pfadd("foos", "a")
+  assert_equal "OK", r.watch("foos")
+  r.unwatch
+  r.del "foos"
+  r.close
+end
+
+assert("Values that are not Strings reach the server as their to_s") do
+  r = Redis.new HOST, PORT
+  r.flushall
+  now = 1700000001
+
+  # each conversion makes a String that only the command refers to
+  5.times do
+    r.hmset "hash", "count", 1000001, "ts", now, :a_long_field_name, 1234567.5, 42, nil
+    assert_equal({"count" => "1000001", "ts" => "1700000001", "a_long_field_name" => "1234567.5", "42" => ""},
+                 r.hgetall("hash"))
+    r.del "hash"
+
+    r.mset "one", 1000001, 2000002, now, :three, 3000003
+    assert_equal ["1000001", "1700000001", "3000003"], r.mget("one", 2000002, :three)
+    assert_equal ["1000001", "1700000001", "3000003"], r.mget("one", "2000002", "three")
+  end
+
+  r.hmset "hash", 1000001, "a", 1000002, "b", 1000003, "c"
+  assert_equal ["a", "b", "c"], r.hmget("hash", 1000001, 1000002, 1000003)
+
+  assert_equal 1, r.pfadd("log", 1000001, 1000002, 1000003)
+  assert_equal 0, r.pfadd("log", "1000001", "1000002", "1000003")
+  assert_equal 1, r.pfadd("4000004", "a")
+  assert_equal 1, r.pfadd("5000005", "b")
+  assert_equal 5, r.pfcount("log", 4000004, 5000005)
+  r.pfmerge "all", "log", 4000004, 5000005
+  assert_equal 5, r.pfcount("all")
+
+  other = Redis.new HOST, PORT
+  r.watch "hash", 6000006, 7000007
+  other.set "6000006", "changed"
+  r.multi
+  r.set "result", "stored"
+  assert_nil r.exec
+  other.close
+
+  r.flushall
+  r.close
+end
+
+assert("Redis#set with EX or PX as a String") do
+  r = Redis.new HOST, PORT
+  5.times do
+    assert_equal "OK", r.set("hoge", "fuga", {"EX" => 1000.to_s, "NX" => false})
+    assert_true r.ttl("hoge") > 900
+    assert_equal "OK", r.set("hoge", "fuga", {"PX" => 1000000.to_s, "XX" => true})
+    assert_true r.ttl("hoge") > 900
+  end
+  r.del "hoge"
+  r.close
+end
+
+assert("Redis#set leaves the Hash of options as it is") do
+  r = Redis.new HOST, PORT
+  r.flushall
+
+  opts = {"EX" => "1000", "NX" => true}
+  assert_equal "OK", r.set("first", "a", opts)
+  assert_equal "OK", r.set("second", "b", opts)
+  # each command has all the options
+  assert_true r.ttl("first") > 900
+  assert_true r.ttl("second") > 900
+  assert_nil r.set("second", "c", opts)
+  assert_equal "b", r.get("second")
+  assert_equal({"EX" => "1000", "NX" => true}, opts)
+
+  opts = {"PX" => 1000000, "XX" => true}.freeze
+  assert_equal "OK", r.set("second", "d", opts)
+  assert_nil r.set("third", "e", opts)
+  assert_true r.ttl("second") > 900
+  assert_equal({"PX" => 1000000, "XX" => true}, opts)
+
+  # the message of an option that is not known names that option only
+  opts = {"EX" => 10, "ex" => 10}
+  2.times do
+    message = assert_raise(ArgumentError) {r.set "hoge", "fuga", opts}.message
+    assert_equal 'unknown option(s) specified ["ex"]', message[0, 34]
+  end
+  assert_raise(ArgumentError) {r.set "hoge", "fuga", {"EX" => 10, "PX" => 10}}
+  assert_raise(ArgumentError) {r.set "hoge", "fuga", {"NX" => true, "XX" => true}}
+  assert_nil r.get("hoge")
+
+  r.flushall
+  r.close
+end
+
+assert("Redis#queue with Symbols as values") do
+  r = Redis.new HOST, PORT
+  r.queue(:echo, :abc)
+  r.queue(:type, :xyz)
+  r.queue(:set, :key, :value)
+  r.queue(:get, :key)
+  r.queue(:del, :key)
+  assert_equal ["abc", :none, :OK, "value", 1], r.bulk_reply
+  r.close
+end
+
+assert("The message of an error reply of Redis#mget, #hmget, #mset and #hmset") do
+  r = Redis.new HOST, SECURED_PORT
+  message = assert_raise(Redis::ReplyError) {r.get "foo"}.message
+
+  assert_equal message, assert_raise(ArgumentError) {r.mget "foo", "bar"}.message
+  assert_equal message, assert_raise(ArgumentError) {r.hmget "foo", "bar"}.message
+  assert_equal message, assert_raise(ArgumentError) {r.mset "foo", "bar"}.message
+  assert_equal message, assert_raise(ArgumentError) {r.hmset "foo", "bar", "baz"}.message
+  r.close
+end
+
+# An Array of mruby holds up to 131072 values (MRB_ARY_LENGTH_MAX), and a
+# String up to 1 MB or more (MRB_STR_LENGTH_MAX), if the build has a limit.
+# The sanitizer job of the CI reports a reply that is not freed.
+assert("A reply that raises while the gem converts it") do
+  r = Redis.new HOST, PORT
+  r.flushall
+
+  # an error in the array of a reply
+  3.times do
+    r.multi
+    r.set "hoge", "fuga"
+    r.incr "hoge"
+    r.set "hoge", "piyo"
+    assert_raise(Redis::ReplyError) {r.exec}
+    assert_equal "piyo", r.get("hoge")
+  end
+
+  # an array of more values than an Array holds
+  132.times {|i| r.sadd "set", *(0...1000).map {|j| (i * 1000 + j).to_s}}
+  assert_equal 132000, r.scard("set")
+  3.times do
+    assert_raise(ArgumentError) {r.smembers "set"}
+    assert_equal "PONG", r.ping
+  end
+
+  # a value of more bytes than a String holds
+  r.queue(:setrange, "big", 20 * 1024 * 1024, "a")
+  r.reply
+  3.times do
+    begin
+      r.get "big"
+    rescue ArgumentError
+    end
+    begin
+      r.mget "hoge", "big"
+    rescue ArgumentError
+    end
+    assert_equal "PONG", r.ping
+  end
+
+  r.flushall
+  r.close
+end
+
+assert("A reply of a type that the gem does not convert") do
+  r = Redis.new HOST, PORT
+  r.flushall
+  r.hset "hash", "one", "1"
+
+  # a server of version 6 or later replies with maps from here on
+  r.queue(:hello, "3")
+  reply = begin
+            r.reply
+          rescue Redis::ConnectionError => e
+            e
+          end
+  # an older server does not know the command
+  unless reply.is_a?(Redis::ReplyError)
+    assert_equal "unknown reply type", reply.message
+    3.times do
+      r.queue(:hgetall, "hash")
+      assert_raise(Redis::ConnectionError) {r.reply}
+      assert_raise(Redis::ConnectionError) {r.hgetall "hash"}
+    end
+    # the replies after it are still there
+    r.queue(:hgetall, "hash")
+    r.queue(:echo, "abc")
+    r.queue(:echo, "def")
+    assert_raise(Redis::ConnectionError) {r.bulk_reply}
+    assert_equal ["abc", "def"], r.bulk_reply
+    assert_equal "PONG", r.ping
+  end
+
+  r.close
 end

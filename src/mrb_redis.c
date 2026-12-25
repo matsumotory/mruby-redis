@@ -80,7 +80,11 @@ typedef struct ReplyHandlingRule {
     .status_to_symbol = FALSE, .integer_to_bool = FALSE, .emptyarray_to_nil = FALSE, .return_exception = FALSE,        \
   }
 
+typedef mrb_value (*mrb_redis_reply_converter)(redisReply *reply, mrb_state *mrb, const ReplyHandlingRule *rule);
+
 static inline mrb_value mrb_redis_get_reply(redisReply *reply, mrb_state *mrb, const ReplyHandlingRule *rule);
+static mrb_value mrb_redis_take_reply(mrb_state *mrb, redisReply *reply, mrb_redis_reply_converter convert,
+                                      const ReplyHandlingRule *rule);
 static inline int mrb_redis_create_command_noarg(mrb_state *mrb, const char *cmd, const char **argv, size_t *lens);
 static inline int mrb_redis_create_command_str(mrb_state *mrb, const char *cmd, const char **argv, size_t *lens);
 static inline int mrb_redis_create_command_int(mrb_state *mrb, const char *cmd, const char **argv, size_t *lens);
@@ -94,6 +98,8 @@ static inline int mrb_redis_create_command_str_int_int(mrb_state *mrb, const cha
                                                        size_t *lens);
 static inline int mrb_redis_create_command_str_float_str(mrb_state *mrb, const char *cmd, const char **argv,
                                                          size_t *lens);
+static void mrb_redis_put_args(mrb_state *mrb, const mrb_value *args, mrb_int args_len, const char **argv,
+                               size_t *lens);
 static inline redisContext *mrb_redis_get_context(mrb_state *mrb, mrb_value self);
 static inline mrb_value mrb_redis_execute_command(mrb_state *mrb, mrb_value self, int argc, const char **argv,
                                                   const size_t *lens, const ReplyHandlingRule *rule);
@@ -186,18 +192,18 @@ static mrb_value mrb_redis_connect_set_raw(mrb_state *mrb, mrb_value self)
 {
   redisContext *rc;
   mrb_redis_kept_connection *kept;
-  mrb_value host, port;
-  mrb_int timeout = 1;
+  mrb_value host;
+  mrb_int port, timeout = 1;
   struct timeval timeout_struct = {timeout, 0};
 
-  if (mrb_get_args(mrb, "oo|i", &host, &port, &timeout) == 3) {
+  if (mrb_get_args(mrb, "Si|i", &host, &port, &timeout) == 3) {
     timeout_struct.tv_sec = timeout;
   }
 
   /* before the connection is made, so that no exception can leave it unowned */
   kept = mrb_redis_kept_connection_get(mrb, TRUE);
 
-  rc = redisConnectWithTimeout(mrb_str_to_cstr(mrb, host), mrb_fixnum(port), timeout_struct);
+  rc = redisConnectWithTimeout(mrb_str_to_cstr(mrb, host), (int)port, timeout_struct);
   if (rc == NULL || rc->err) {
     redisFree(rc);
     mrb_raise(mrb, E_REDIS_ERROR, "redis connection failed.");
@@ -216,14 +222,14 @@ static mrb_value mrb_redis_connect_set_raw(mrb_state *mrb, mrb_value self)
  */
 static mrb_value mrb_redis_connect(mrb_state *mrb, mrb_value self)
 {
-  mrb_value host, port;
-  mrb_int timeout = 1;
+  mrb_value host;
+  mrb_int port, timeout = 1;
   struct timeval timeout_struct = {timeout, 0};
   mrb_int argc;
   mrb_redis_kept_connection *kept = NULL;
   redisContext *rc;
 
-  argc = mrb_get_args(mrb, "|oo|i", &host, &port, &timeout);
+  argc = mrb_get_args(mrb, "|Sii", &host, &port, &timeout);
   if (argc == 1) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "wrong number of arguments (given 1, expected 0, 2 or 3)");
   }
@@ -249,7 +255,7 @@ static mrb_value mrb_redis_connect(mrb_state *mrb, mrb_value self)
     if (argc == 3) {
       timeout_struct.tv_sec = timeout;
     }
-    rc = redisConnectWithTimeout(mrb_str_to_cstr(mrb, host), mrb_fixnum(port), timeout_struct);
+    rc = redisConnectWithTimeout(mrb_str_to_cstr(mrb, host), (int)port, timeout_struct);
     if (rc == NULL || rc->err) {
       redisFree(rc);
       mrb_raise(mrb, E_REDIS_ERROR, "redis connection failed.");
@@ -336,6 +342,46 @@ static mrb_value mrb_redis_select(mrb_state *mrb, mrb_value self)
   return mrb_redis_execute_command(mrb, self, argc, argv, lens, &rule);
 }
 
+/* The options of Redis#set, which stay in the Hash of the script */
+typedef struct {
+  mrb_value ex, px;
+  mrb_bool nx, xx;
+  mrb_bool unknown;
+} mrb_redis_set_options;
+
+static int mrb_redis_set_option(mrb_state *mrb, mrb_value key, mrb_value val, void *data)
+{
+  mrb_redis_set_options *options = (mrb_redis_set_options *)data;
+
+  if (!mrb_string_p(key) || RSTRING_LEN(key) != 2) {
+    options->unknown = TRUE;
+  } else if (memcmp(RSTRING_PTR(key), "EX", 2) == 0) {
+    options->ex = val;
+  } else if (memcmp(RSTRING_PTR(key), "PX", 2) == 0) {
+    options->px = val;
+  } else if (memcmp(RSTRING_PTR(key), "NX", 2) == 0) {
+    options->nx = mrb_bool(val);
+  } else if (memcmp(RSTRING_PTR(key), "XX", 2) == 0) {
+    options->xx = mrb_bool(val);
+  } else {
+    options->unknown = TRUE;
+  }
+  return 0;
+}
+
+static void mrb_redis_set_unknown_option(mrb_state *mrb, mrb_value opt)
+{
+  static const char *const known[] = {"EX", "PX", "NX", "XX"};
+  size_t i;
+
+  opt = mrb_hash_dup(mrb, opt);
+  for (i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+    mrb_hash_delete_key(mrb, opt, mrb_str_new_cstr(mrb, known[i]));
+  }
+  mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown option(s) specified %S (note: only string can be key, not the symbol",
+             mrb_hash_keys(mrb, opt));
+}
+
 static mrb_value mrb_redis_set(mrb_state *mrb, mrb_value self)
 {
   mrb_value key, val, opt;
@@ -349,16 +395,18 @@ static mrb_value mrb_redis_set(mrb_state *mrb, mrb_value self)
 
   CREATE_REDIS_COMMAND_ARG2(argv, lens, "SET", key, val);
   if (b) {
-    mrb_value ex = mrb_hash_delete_key(mrb, opt, mrb_str_new_cstr(mrb, "EX"));
-    mrb_value px = mrb_hash_delete_key(mrb, opt, mrb_str_new_cstr(mrb, "PX"));
-    mrb_bool nx = mrb_bool(mrb_hash_delete_key(mrb, opt, mrb_str_new_cstr(mrb, "NX")));
-    mrb_bool xx = mrb_bool(mrb_hash_delete_key(mrb, opt, mrb_str_new_cstr(mrb, "XX")));
+    mrb_redis_set_options options = {mrb_nil_value(), mrb_nil_value(), FALSE, FALSE, FALSE};
+    mrb_value ex, px;
+
+    mrb_hash_foreach(mrb, mrb_hash_ptr(opt), mrb_redis_set_option, &options);
+    ex = options.ex;
+    px = options.px;
 
     if (!mrb_nil_p(ex) && !mrb_nil_p(px)) {
       mrb_raise(mrb, E_ARGUMENT_ERROR, "Only one of EX or PX can be set");
     }
 
-    if (nx && xx) {
+    if (options.nx && options.xx) {
       mrb_raise(mrb, E_ARGUMENT_ERROR, "Either NX or XX is true");
     }
 
@@ -392,21 +440,20 @@ static mrb_value mrb_redis_set(mrb_state *mrb, mrb_value self)
       c++;
     }
 
-    if (nx) {
+    if (options.nx) {
       argv[c] = "NX";
       lens[c] = strlen("NX");
       c++;
     }
 
-    if (xx) {
+    if (options.xx) {
       argv[c] = "XX";
       lens[c] = strlen("XX");
       c++;
     }
 
-    if (!mrb_hash_empty_p(mrb, opt)) {
-      mrb_raisef(mrb, E_ARGUMENT_ERROR, "unknown option(s) specified %S (note: only string can be key, not the symbol",
-                 mrb_hash_keys(mrb, opt));
+    if (options.unknown) {
+      mrb_redis_set_unknown_option(mrb, opt);
     }
   }
 
@@ -602,7 +649,7 @@ static mrb_value mrb_redis_sadd(mrb_state *mrb, mrb_value self)
   size_t argc;
   int i;
 
-  mrb_get_args(mrb, "o*", &key, &members, &members_len);
+  mrb_get_args(mrb, "S*", &key, &members, &members_len);
   if (members_len == 0) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "too few arguments");
   }
@@ -613,6 +660,7 @@ static mrb_value mrb_redis_sadd(mrb_state *mrb, mrb_value self)
 
   CREATE_REDIS_COMMAND_ARG1(argv, lens, "SADD", key);
   for (i = 0; i < members_len; i++) {
+    mrb_ensure_string_type(mrb, members[i]);
     argv[i + 2] = RSTRING_PTR(members[i]);
     lens[i + 2] = RSTRING_LEN(members[i]);
   }
@@ -629,7 +677,7 @@ static mrb_value mrb_redis_srem(mrb_state *mrb, mrb_value self)
   size_t *lens, argc;
   int i;
 
-  mrb_get_args(mrb, "o*", &key, &members, &members_len);
+  mrb_get_args(mrb, "S*", &key, &members, &members_len);
   if (members_len < 1) {
     mrb_raise(mrb, E_ARGUMENT_ERROR, "wrong number of arguments");
   }
@@ -640,6 +688,7 @@ static mrb_value mrb_redis_srem(mrb_state *mrb, mrb_value self)
 
   CREATE_REDIS_COMMAND_ARG1(argv, lens, "SREM", key);
   for (i = 0; i < members_len; i++) {
+    mrb_ensure_string_type(mrb, members[i]);
     argv[i + 2] = RSTRING_PTR(members[i]);
     lens[i + 2] = RSTRING_LEN(members[i]);
   }
@@ -757,14 +806,39 @@ static mrb_value mrb_redis_hkeys(mrb_state *mrb, mrb_value self)
   return mrb_redis_execute_command(mrb, self, argc, argv, lens, &rule);
 }
 
+/* The reply of HMGET and MGET: an Array with nil for each value that the server does not have or that is empty */
+static mrb_value mrb_redis_get_values(redisReply *reply, mrb_state *mrb, const ReplyHandlingRule *rule)
+{
+  mrb_value array;
+  size_t i;
+  int ai;
+
+  if (reply->type != REDIS_REPLY_ARRAY) {
+    mrb_raisef(mrb, E_ARGUMENT_ERROR, "%S", mrb_str_new_cstr(mrb, reply->str));
+  }
+  if (reply->elements == 0) {
+    return mrb_nil_value();
+  }
+
+  array = mrb_ary_new(mrb);
+  ai = mrb_gc_arena_save(mrb);
+  for (i = 0; i < reply->elements; i++) {
+    if (reply->element[i]->len > 0) {
+      mrb_ary_push(mrb, array, mrb_str_new(mrb, reply->element[i]->str, reply->element[i]->len));
+    } else {
+      mrb_ary_push(mrb, array, mrb_nil_value());
+    }
+    mrb_gc_arena_restore(mrb, ai);
+  }
+  return array;
+}
+
 static mrb_value mrb_redis_hmget(mrb_state *mrb, mrb_value self)
 {
-  mrb_value *mrb_argv, array;
+  mrb_value *mrb_argv;
   mrb_int argc = 0;
-  int i, ai;
   const char **argv;
   size_t *argvlen;
-  mrb_int argc_current;
   redisContext *rc;
   redisReply *rr;
 
@@ -777,52 +851,25 @@ static mrb_value mrb_redis_hmget(mrb_state *mrb, mrb_value self)
   argv[0] = "HMGET";
   argvlen[0] = sizeof("HMGET") - 1;
 
-  ai = mrb_gc_arena_save(mrb);
-  for (argc_current = 1; argc_current < argc; argc_current++) {
-    mrb_value curr = mrb_str_to_str(mrb, mrb_argv[argc_current - 1]);
-    argv[argc_current] = RSTRING_PTR(curr);
-    argvlen[argc_current] = RSTRING_LEN(curr);
-    mrb_gc_arena_restore(mrb, ai);
-  }
+  mrb_redis_put_args(mrb, mrb_argv, argc - 1, argv + 1, argvlen + 1);
 
-  array = mrb_nil_value();
   rc = mrb_redis_get_context(mrb, self);
   rr = redisCommandArgv(rc, argc, argv, argvlen);
   if (rc->err) {
     mrb_redis_check_error(rc, mrb);
   }
-  if (rr->type == REDIS_REPLY_ARRAY) {
-    if (rr->elements > 0) {
-      array = mrb_ary_new(mrb);
 
-      for (i = 0; i < rr->elements; i++) {
-        if (rr->element[i]->len > 0) {
-          mrb_ary_push(mrb, array, mrb_str_new(mrb, rr->element[i]->str, rr->element[i]->len));
-        } else {
-          mrb_ary_push(mrb, array, mrb_nil_value());
-        }
-      }
-    }
-  } else {
-    mrb_value msg = mrb_str_new_cstr(mrb, rr->str);
-    freeReplyObject(rr);
-    mrb_raisef(mrb, E_ARGUMENT_ERROR, "%S", msg);
-  }
-
-  freeReplyObject(rr);
-  return array;
+  return mrb_redis_take_reply(mrb, rr, mrb_redis_get_values, NULL);
 }
 
 static mrb_value mrb_redis_hmset(mrb_state *mrb, mrb_value self)
 {
   mrb_value *mrb_argv;
   mrb_int argc = 0;
-  redisContext *rc = mrb_redis_get_context(mrb, self);
+  redisContext *rc;
   redisReply *rr;
   const char **argv;
   size_t *argvlen;
-  int ai;
-  mrb_int argc_current;
 
   mrb_get_args(mrb, "*", &mrb_argv, &argc);
   argc++;
@@ -832,14 +879,9 @@ static mrb_value mrb_redis_hmset(mrb_state *mrb, mrb_value self)
   argv[0] = "HMSET";
   argvlen[0] = sizeof("HMSET") - 1;
 
-  ai = mrb_gc_arena_save(mrb);
-  for (argc_current = 1; argc_current < argc; argc_current++) {
-    mrb_value curr = mrb_str_to_str(mrb, mrb_argv[argc_current - 1]);
-    argv[argc_current] = RSTRING_PTR(curr);
-    argvlen[argc_current] = RSTRING_LEN(curr);
-    mrb_gc_arena_restore(mrb, ai);
-  }
+  mrb_redis_put_args(mrb, mrb_argv, argc - 1, argv + 1, argvlen + 1);
 
+  rc = mrb_redis_get_context(mrb, self);
   rr = redisCommandArgv(rc, argc, argv, argvlen);
   if (rc->err) {
     mrb_redis_check_error(rc, mrb);
@@ -877,12 +919,10 @@ static mrb_value mrb_redis_mset(mrb_state *mrb, mrb_value self)
 {
   mrb_value *mrb_argv;
   mrb_int argc = 0;
-  redisContext *rc = mrb_redis_get_context(mrb, self);
+  redisContext *rc;
   redisReply *rr;
   const char **argv;
   size_t *argvlen;
-  int ai;
-  mrb_int argc_current;
 
   mrb_get_args(mrb, "*", &mrb_argv, &argc);
   argc++;
@@ -892,14 +932,9 @@ static mrb_value mrb_redis_mset(mrb_state *mrb, mrb_value self)
   argv[0] = "MSET";
   argvlen[0] = sizeof("MSET") - 1;
 
-  ai = mrb_gc_arena_save(mrb);
-  for (argc_current = 1; argc_current < argc; argc_current++) {
-    mrb_value curr = mrb_str_to_str(mrb, mrb_argv[argc_current - 1]);
-    argv[argc_current] = RSTRING_PTR(curr);
-    argvlen[argc_current] = RSTRING_LEN(curr);
-    mrb_gc_arena_restore(mrb, ai);
-  }
+  mrb_redis_put_args(mrb, mrb_argv, argc - 1, argv + 1, argvlen + 1);
 
+  rc = mrb_redis_get_context(mrb, self);
   rr = redisCommandArgv(rc, argc, argv, argvlen);
   if (rc->err) {
     mrb_redis_check_error(rc, mrb);
@@ -917,12 +952,10 @@ static mrb_value mrb_redis_mset(mrb_state *mrb, mrb_value self)
 
 static mrb_value mrb_redis_mget(mrb_state *mrb, mrb_value self)
 {
-  mrb_value *mrb_argv, array;
+  mrb_value *mrb_argv;
   mrb_int argc = 0;
-  int i, ai;
   const char **argv;
   size_t *argvlen;
-  mrb_int argc_current;
   redisContext *rc;
   redisReply *rr;
 
@@ -935,40 +968,15 @@ static mrb_value mrb_redis_mget(mrb_state *mrb, mrb_value self)
   argv[0] = "MGET";
   argvlen[0] = sizeof("MGET") - 1;
 
-  ai = mrb_gc_arena_save(mrb);
-  for (argc_current = 1; argc_current < argc; argc_current++) {
-    mrb_value curr = mrb_str_to_str(mrb, mrb_argv[argc_current - 1]);
-    argv[argc_current] = RSTRING_PTR(curr);
-    argvlen[argc_current] = RSTRING_LEN(curr);
-    mrb_gc_arena_restore(mrb, ai);
-  }
+  mrb_redis_put_args(mrb, mrb_argv, argc - 1, argv + 1, argvlen + 1);
 
-  array = mrb_nil_value();
   rc = mrb_redis_get_context(mrb, self);
   rr = redisCommandArgv(rc, argc, argv, argvlen);
   if (rc->err) {
     mrb_redis_check_error(rc, mrb);
   }
-  if (rr->type == REDIS_REPLY_ARRAY) {
-    if (rr->elements > 0) {
-      array = mrb_ary_new(mrb);
 
-      for (i = 0; i < rr->elements; i++) {
-        if (rr->element[i]->len > 0) {
-          mrb_ary_push(mrb, array, mrb_str_new(mrb, rr->element[i]->str, rr->element[i]->len));
-        } else {
-          mrb_ary_push(mrb, array, mrb_nil_value());
-        }
-      }
-    }
-  } else {
-    char const *msg = rr->str;
-    freeReplyObject(rr);
-    mrb_raise(mrb, E_ARGUMENT_ERROR, msg);
-  }
-
-  freeReplyObject(rr);
-  return array;
+  return mrb_redis_take_reply(mrb, rr, mrb_redis_get_values, NULL);
 }
 
 
@@ -1063,7 +1071,7 @@ static mrb_value mrb_redis_pfadd(mrb_state *mrb, mrb_value self)
   const char **argv;
   size_t *argvlen;
 
-  mrb_get_args(mrb, "o*", &key, &mrb_rest_argv, &rest_argc);
+  mrb_get_args(mrb, "S*", &key, &mrb_rest_argv, &rest_argc);
   argc = rest_argc + 2;
 
   argv = (const char **)alloca(argc * sizeof(char *));
@@ -1071,16 +1079,7 @@ static mrb_value mrb_redis_pfadd(mrb_state *mrb, mrb_value self)
 
   CREATE_REDIS_COMMAND_ARG1(argv, argvlen, "PFADD", key);
 
-  if (argc > 2) {
-    int ai = mrb_gc_arena_save(mrb);
-    mrb_int argc_current;
-    for (argc_current = 2; argc_current < argc; argc_current++) {
-      mrb_value curr = mrb_str_to_str(mrb, mrb_rest_argv[argc_current - 2]);
-      argv[argc_current] = RSTRING_PTR(curr);
-      argvlen[argc_current] = RSTRING_LEN(curr);
-      mrb_gc_arena_restore(mrb, ai);
-    }
-  }
+  mrb_redis_put_args(mrb, mrb_rest_argv, rest_argc, argv + 2, argvlen + 2);
 
   ReplyHandlingRule rule = DEFAULT_REPLY_HANDLING_RULE;
   return mrb_redis_execute_command(mrb, self, argc, argv, argvlen, &rule);
@@ -1093,7 +1092,7 @@ static mrb_value mrb_redis_pfcount(mrb_state *mrb, mrb_value self)
   const char **argv;
   size_t *argvlen;
 
-  mrb_get_args(mrb, "o*", &key, &mrb_rest_argv, &rest_argc);
+  mrb_get_args(mrb, "S*", &key, &mrb_rest_argv, &rest_argc);
   argc = rest_argc + 2;
 
   argv = (const char **)alloca(argc * sizeof(char *));
@@ -1101,16 +1100,7 @@ static mrb_value mrb_redis_pfcount(mrb_state *mrb, mrb_value self)
 
   CREATE_REDIS_COMMAND_ARG1(argv, argvlen, "PFCOUNT", key);
 
-  if (argc > 2) {
-    int ai = mrb_gc_arena_save(mrb);
-    mrb_int argc_current;
-    for (argc_current = 2; argc_current < argc; argc_current++) {
-      mrb_value curr = mrb_str_to_str(mrb, mrb_rest_argv[argc_current - 2]);
-      argv[argc_current] = RSTRING_PTR(curr);
-      argvlen[argc_current] = RSTRING_LEN(curr);
-      mrb_gc_arena_restore(mrb, ai);
-    }
-  }
+  mrb_redis_put_args(mrb, mrb_rest_argv, rest_argc, argv + 2, argvlen + 2);
 
   ReplyHandlingRule rule = DEFAULT_REPLY_HANDLING_RULE;
   return mrb_redis_execute_command(mrb, self, argc, argv, argvlen, &rule);
@@ -1123,7 +1113,7 @@ static mrb_value mrb_redis_pfmerge(mrb_state *mrb, mrb_value self)
   const char **argv;
   size_t *argvlen;
 
-  mrb_get_args(mrb, "oo*", &dest_struct, &src_struct, &mrb_rest_argv, &rest_argc);
+  mrb_get_args(mrb, "SS*", &dest_struct, &src_struct, &mrb_rest_argv, &rest_argc);
   argc = rest_argc + 3;
 
   argv = (const char **)alloca(argc * sizeof(char *));
@@ -1131,16 +1121,7 @@ static mrb_value mrb_redis_pfmerge(mrb_state *mrb, mrb_value self)
 
   CREATE_REDIS_COMMAND_ARG2(argv, argvlen, "PFMERGE", dest_struct, src_struct);
 
-  if (argc > 3) {
-    int ai = mrb_gc_arena_save(mrb);
-    mrb_int argc_current;
-    for (argc_current = 3; argc_current < argc; argc_current++) {
-      mrb_value curr = mrb_str_to_str(mrb, mrb_rest_argv[argc_current - 3]);
-      argv[argc_current] = RSTRING_PTR(curr);
-      argvlen[argc_current] = RSTRING_LEN(curr);
-      mrb_gc_arena_restore(mrb, ai);
-    }
-  }
+  mrb_redis_put_args(mrb, mrb_rest_argv, rest_argc, argv + 3, argvlen + 3);
 
   ReplyHandlingRule rule = DEFAULT_REPLY_HANDLING_RULE;
   return mrb_redis_execute_command(mrb, self, argc, argv, argvlen, &rule);
@@ -1160,6 +1141,7 @@ static mrb_value mrb_redis_close(mrb_state *mrb, mrb_value self)
 
 static inline mrb_value mrb_redis_get_ary_reply(redisReply *reply, mrb_state *mrb, const ReplyHandlingRule *rule);
 
+/* Does not free reply, which can be a part of another one: mrb_redis_take_reply frees the whole */
 static inline mrb_value mrb_redis_get_reply(redisReply *reply, mrb_state *mrb, const ReplyHandlingRule *rule)
 {
   switch (reply->type) {
@@ -1194,12 +1176,10 @@ static inline mrb_value mrb_redis_get_reply(redisReply *reply, mrb_state *mrb, c
     if (rule->return_exception) {
       return exc;
     } else {
-      freeReplyObject(reply);
       mrb_exc_raise(mrb, exc);
     }
   } break;
   default:
-    freeReplyObject(reply);
     mrb_raise(mrb, E_REDIS_ERROR, "unknown reply type");
   }
 }
@@ -1220,11 +1200,37 @@ static inline mrb_value mrb_redis_get_ary_reply(redisReply *reply, mrb_state *mr
   return ary;
 }
 
+/* Converts reply with convert, and frees it, also when the conversion raises */
+static mrb_value mrb_redis_take_reply(mrb_state *mrb, redisReply *reply, mrb_redis_reply_converter convert,
+                                      const ReplyHandlingRule *rule)
+{
+  struct mrb_jmpbuf *prev_jmp = mrb->jmp;
+  struct mrb_jmpbuf c_jmp;
+  mrb_value value = mrb_nil_value();
+
+  MRB_TRY(&c_jmp)
+  {
+    mrb->jmp = &c_jmp;
+    value = convert(reply, mrb, rule);
+    mrb->jmp = prev_jmp;
+  }
+  MRB_CATCH(&c_jmp)
+  {
+    mrb->jmp = prev_jmp;
+    freeReplyObject(reply);
+    MRB_THROW(mrb->jmp);
+  }
+  MRB_END_EXC(&c_jmp);
+
+  freeReplyObject(reply);
+  return value;
+}
+
 static mrb_value mrb_redisAppendCommandArgv(mrb_state *mrb, mrb_value self)
 {
   mrb_sym command;
   mrb_value *mrb_argv;
-  mrb_int argc = 0, argc_current;
+  mrb_int argc = 0;
   const char **argv;
   size_t *argvlen;
   mrb_int command_len;
@@ -1240,14 +1246,7 @@ static mrb_value mrb_redisAppendCommandArgv(mrb_state *mrb, mrb_value self)
   argv = (const char **)alloca(argc * sizeof(char *));
   argvlen = (size_t *)alloca(argc * sizeof(size_t));
 
-  argv[0] = mrb_sym2name_len(mrb, command, &command_len);
-  argvlen[0] = command_len;
-
-  for (argc_current = 1; argc_current < argc; argc_current++) {
-    mrb_value curr = mrb_str_to_str(mrb, mrb_argv[argc_current - 1]);
-    argv[argc_current] = RSTRING_PTR(curr);
-    argvlen[argc_current] = RSTRING_LEN(curr);
-  }
+  mrb_redis_put_args(mrb, mrb_argv, argc - 1, argv + 1, argvlen + 1);
 
   queue_counter_sym = mrb_intern_lit(mrb, "queue_counter");
   queue_counter_val = mrb_iv_get(mrb, self, queue_counter_sym);
@@ -1260,6 +1259,9 @@ static mrb_value mrb_redisAppendCommandArgv(mrb_state *mrb, mrb_value self)
   }
 
   context = mrb_redis_get_context(mrb, self);
+  /* last, because the name of a short Symbol is in a buffer that the next one overwrites */
+  argv[0] = mrb_sym2name_len(mrb, command, &command_len);
+  argvlen[0] = command_len;
   errno = 0;
   rc = redisAppendCommandArgv(context, argc, argv, argvlen);
   if (rc == REDIS_OK) {
@@ -1294,29 +1296,13 @@ static mrb_value mrb_redisGetReply(mrb_state *mrb, mrb_value self)
   errno = 0;
   rc = redisGetReply(context, (void **)&reply);
   if (rc == REDIS_OK && reply != NULL) {
-    struct mrb_jmpbuf *prev_jmp = mrb->jmp;
-    struct mrb_jmpbuf c_jmp;
-
-    MRB_TRY(&c_jmp)
-    {
-      mrb->jmp = &c_jmp;
-      reply_val = mrb_redis_get_reply(reply, mrb, &rule);
-      if (queue_counter > 1) {
-        mrb_iv_set(mrb, self, queue_counter_sym, mrb_fixnum_value(--queue_counter));
-      } else {
-        mrb_iv_remove(mrb, self, queue_counter_sym);
-      }
-      mrb->jmp = prev_jmp;
+    /* the reply is read, also when its conversion raises */
+    if (queue_counter > 1) {
+      mrb_iv_set(mrb, self, queue_counter_sym, mrb_fixnum_value(--queue_counter));
+    } else {
+      mrb_iv_remove(mrb, self, queue_counter_sym);
     }
-    MRB_CATCH(&c_jmp)
-    {
-      mrb->jmp = prev_jmp;
-      freeReplyObject(reply);
-      MRB_THROW(mrb->jmp);
-    }
-    MRB_END_EXC(&c_jmp);
-
-    freeReplyObject(reply);
+    reply_val = mrb_redis_take_reply(mrb, reply, mrb_redis_get_reply, &rule);
   } else {
     mrb_redis_check_error(context, mrb);
   }
@@ -1381,7 +1367,7 @@ static mrb_value mrb_redis_watch(mrb_state *mrb, mrb_value self)
   const char **argv;
   size_t *argvlen;
 
-  mrb_get_args(mrb, "o*", &key, &mrb_rest_argv, &rest_argc);
+  mrb_get_args(mrb, "S*", &key, &mrb_rest_argv, &rest_argc);
   argc = rest_argc + 2;
 
   argv = (const char **)alloca(argc * sizeof(char *));
@@ -1389,16 +1375,7 @@ static mrb_value mrb_redis_watch(mrb_state *mrb, mrb_value self)
 
   CREATE_REDIS_COMMAND_ARG1(argv, argvlen, "WATCH", key);
 
-  if (argc > 2) {
-    int ai = mrb_gc_arena_save(mrb);
-    mrb_int argc_current;
-    for (argc_current = 2; argc_current < argc; argc_current++) {
-      mrb_value curr = mrb_str_to_str(mrb, mrb_rest_argv[argc_current - 2]);
-      argv[argc_current] = RSTRING_PTR(curr);
-      argvlen[argc_current] = RSTRING_LEN(curr);
-      mrb_gc_arena_restore(mrb, ai);
-    }
-  }
+  mrb_redis_put_args(mrb, mrb_rest_argv, rest_argc, argv + 2, argvlen + 2);
 
   ReplyHandlingRule rule = DEFAULT_REPLY_HANDLING_RULE;
   return mrb_redis_execute_command(mrb, self, argc, argv, argvlen, &rule);
@@ -1515,6 +1492,22 @@ static inline int mrb_redis_create_command_str_float_str(mrb_state *mrb, const c
   return 4;
 }
 
+/*
+ * Puts each of the args_len values of args, converted with to_s, into argv and
+ * lens. Only the GC arena refers to the Strings that the conversion makes, and
+ * argv points into them: the caller sends the command before it restores the
+ * arena.
+ */
+static void mrb_redis_put_args(mrb_state *mrb, const mrb_value *args, mrb_int args_len, const char **argv, size_t *lens)
+{
+  mrb_int i;
+  for (i = 0; i < args_len; i++) {
+    mrb_value str = mrb_str_to_str(mrb, args[i]);
+    argv[i] = RSTRING_PTR(str);
+    lens[i] = RSTRING_LEN(str);
+  }
+}
+
 static inline redisContext *mrb_redis_get_context(mrb_state *mrb, mrb_value self)
 {
   redisContext *context = DATA_PTR(self);
@@ -1527,7 +1520,6 @@ static inline redisContext *mrb_redis_get_context(mrb_state *mrb, mrb_value self
 static inline mrb_value mrb_redis_execute_command(mrb_state *mrb, mrb_value self, int argc, const char **argv,
                                                   const size_t *lens, const ReplyHandlingRule *rule)
 {
-  mrb_value ret;
   redisReply *rr;
   redisContext *rc = mrb_redis_get_context(mrb, self);
 
@@ -1536,9 +1528,7 @@ static inline mrb_value mrb_redis_execute_command(mrb_state *mrb, mrb_value self
     mrb_redis_check_error(rc, mrb);
   }
 
-  ret = mrb_redis_get_reply(rr, mrb, rule);
-  freeReplyObject(rr);
-  return ret;
+  return mrb_redis_take_reply(mrb, rr, mrb_redis_get_reply, rule);
 }
 
 void mrb_mruby_redis_gem_init(mrb_state *mrb)
